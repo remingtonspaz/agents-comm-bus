@@ -81,6 +81,35 @@ export interface CurlCommAdapterOptions {
   /** Daemon storage for durable curl idempotency receipts (AGE-96). */
   storage?: Storage;
   receiptTtlMs?: number;
+  /** Test seam (AGE-116): replaces the loopback `listen` call. */
+  listen?: (server: Server, port: number, host: string) => Promise<void>;
+}
+
+/** AGE-116: default loopback bind; rejects with the raw listen error. */
+export function listenOnLoopback(server: Server, port: number, host: string): Promise<void> {
+  return new Promise<void>((resolvePromise, rejectPromise) => {
+    server.once("error", rejectPromise);
+    server.listen(port, host, () => {
+      server.removeListener("error", rejectPromise);
+      resolvePromise();
+    });
+  });
+}
+
+/**
+ * AGE-116: operator-facing explanation for `listen EACCES` on a pinned port.
+ * EACCES alone does not prove the cause. On Windows a frequent cause is an
+ * OS-excluded TCP range (Hyper-V/WSL/winnat reservations), which can change
+ * after a reboot or a Windows update, so the text says "possibly".
+ */
+export function describeCurlPinnedPortDenied(accountId: string, port: number): string {
+  return (
+    `agents-comm-bus curl[${accountId}]: the OS refused pinned port ${port} (listen EACCES). ` +
+    "The port is possibly inside an OS-excluded TCP range " +
+    "(Windows: netsh int ipv4 show excludedportrange protocol=tcp). " +
+    "The adapter now binds an ephemeral port; callers must read the port from endpoint.json. " +
+    'To keep a fixed port, set "port" in the curl token file to a port outside the excluded ranges.'
+  );
 }
 
 /** Filesystem-safe folder name for an account id like `curl:local`. */
@@ -184,6 +213,7 @@ export class CurlCommAdapter implements CommAdapter {
   private connectionState: CommConnectionState | null = null;
   private server: Server | null = null;
   private boundPort: number | null = null;
+  private portFallback: { requestedPort: number; reason: "listen_eacces" } | null = null;
   private readonly inflightByScope = new Map<string, InflightIdempotentPost>();
 
   constructor(private readonly options: CurlCommAdapterOptions) {
@@ -205,6 +235,11 @@ export class CurlCommAdapter implements CommAdapter {
 
   updateAllowedSenderIds(ids: readonly string[]): void {
     this.allowedSenders = new Set(ids);
+  }
+
+  /** AGE-116: set while an ephemeral port replaces a pinned port that the OS refused. */
+  get pinnedPortFallback(): { requestedPort: number; reason: "listen_eacces" } | null {
+    return this.portFallback;
   }
 
   /** Bound loopback port once started (ephemeral binds resolve here). */
@@ -231,13 +266,22 @@ export class CurlCommAdapter implements CommAdapter {
         });
       });
     });
-    await new Promise<void>((resolvePromise, rejectPromise) => {
-      server.once("error", rejectPromise);
-      server.listen(this.options.port ?? 0, CURL_LOOPBACK_HOST, () => {
-        server.removeListener("error", rejectPromise);
-        resolvePromise();
-      });
-    });
+    const listen = this.options.listen ?? listenOnLoopback;
+    const requestedPort = this.options.port ?? 0;
+    let fallback: { requestedPort: number; reason: "listen_eacces" } | null = null;
+    this.portFallback = null;
+    try {
+      await listen(server, requestedPort, CURL_LOOPBACK_HOST);
+    } catch (error) {
+      // AGE-116: only a REFUSED pinned port falls back. EADDRINUSE and every
+      // other failure still fail loudly: another listener can own that port.
+      if (requestedPort === 0 || (error as NodeJS.ErrnoException)?.code !== "EACCES") throw error;
+      this.log(describeCurlPinnedPortDenied(String(this.accountId), requestedPort));
+      // A fallback failure propagates; no server, port or fallback state is kept.
+      await listen(server, 0, CURL_LOOPBACK_HOST);
+      fallback = { requestedPort, reason: "listen_eacces" };
+    }
+    this.portFallback = fallback;
     this.server = server;
     this.boundPort = (server.address() as AddressInfo).port;
     await this.writeEndpointFile();
@@ -252,6 +296,7 @@ export class CurlCommAdapter implements CommAdapter {
     }
     await this.removeEndpointFile();
     this.boundPort = null;
+    this.portFallback = null;
     this.emitState("disconnected");
   }
 
@@ -613,6 +658,12 @@ export class CurlCommAdapter implements CommAdapter {
             agent: this.options.agent,
             host: CURL_LOOPBACK_HOST,
             port: this.boundPort,
+            ...(this.portFallback
+              ? {
+                  requested_port: this.portFallback.requestedPort,
+                  port_fallback_reason: this.portFallback.reason,
+                }
+              : {}),
             url: `http://${CURL_LOOPBACK_HOST}:${this.boundPort}${CURL_MESSAGES_PATH}`,
             pid: process.pid,
             started_at: this.now(),

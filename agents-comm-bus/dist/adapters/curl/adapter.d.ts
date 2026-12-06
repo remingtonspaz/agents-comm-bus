@@ -1,3 +1,4 @@
+import { type Server } from "node:http";
 import type { AccountId, ChatRef, CommAdapter, CommConnectionState, CommId, FailureClassification, FilterDropEvent, InboundAcceptance, Message, OutboundPayload, SendResult, Storage } from "agents-comm-bus-core";
 export { syntheticChatNativeId } from "./idempotency.js";
 export declare const CURL_LOOPBACK_HOST = "127.0.0.1";
@@ -30,7 +31,18 @@ export interface CurlCommAdapterOptions {
     /** Daemon storage for durable curl idempotency receipts (AGE-96). */
     storage?: Storage;
     receiptTtlMs?: number;
+    /** Test seam (AGE-116): replaces the loopback `listen` call. */
+    listen?: (server: Server, port: number, host: string) => Promise<void>;
 }
+/** AGE-116: default loopback bind; rejects with the raw listen error. */
+export declare function listenOnLoopback(server: Server, port: number, host: string): Promise<void>;
+/**
+ * AGE-116: operator-facing explanation for `listen EACCES` on a pinned port.
+ * EACCES alone does not prove the cause. On Windows a frequent cause is an
+ * OS-excluded TCP range (Hyper-V/WSL/winnat reservations), which can change
+ * after a reboot or a Windows update, so the text says "possibly".
+ */
+export declare function describeCurlPinnedPortDenied(accountId: string, port: number): string;
 /** Filesystem-safe folder name for an account id like `curl:local`. */
 export declare function sanitizeAccountIdForPath(accountId: string): string;
 export declare function curlEndpointFilePath(stateRoot: string, accountId: string): string;
@@ -70,10 +82,16 @@ export declare class CurlCommAdapter implements CommAdapter {
     private connectionState;
     private server;
     private boundPort;
+    private portFallback;
     private readonly inflightByScope;
     constructor(options: CurlCommAdapterOptions);
     get allowedSenderIds(): readonly string[];
     updateAllowedSenderIds(ids: readonly string[]): void;
+    /** AGE-116: set while an ephemeral port replaces a pinned port that the OS refused. */
+    get pinnedPortFallback(): {
+        requestedPort: number;
+        reason: "listen_eacces";
+    } | null;
     /** Bound loopback port once started (ephemeral binds resolve here). */
     get port(): number | null;
     /**

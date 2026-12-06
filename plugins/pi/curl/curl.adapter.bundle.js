@@ -165,6 +165,18 @@ function curlRequestHash(input) {
 var CURL_LOOPBACK_HOST = "127.0.0.1";
 var CURL_MESSAGES_PATH = "/messages";
 var DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+function listenOnLoopback(server, port, host) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    server.once("error", rejectPromise);
+    server.listen(port, host, () => {
+      server.removeListener("error", rejectPromise);
+      resolvePromise();
+    });
+  });
+}
+function describeCurlPinnedPortDenied(accountId, port) {
+  return `agents-comm-bus curl[${accountId}]: the OS refused pinned port ${port} (listen EACCES). The port is possibly inside an OS-excluded TCP range (Windows: netsh int ipv4 show excludedportrange protocol=tcp). The adapter now binds an ephemeral port; callers must read the port from endpoint.json. To keep a fixed port, set "port" in the curl token file to a port outside the excluded ranges.`;
+}
 function sanitizeAccountIdForPath(accountId) {
   return accountId.replace(/[^A-Za-z0-9._-]+/g, "-");
 }
@@ -248,12 +260,17 @@ var CurlCommAdapter = class {
   connectionState = null;
   server = null;
   boundPort = null;
+  portFallback = null;
   inflightByScope = /* @__PURE__ */ new Map();
   get allowedSenderIds() {
     return Array.from(this.allowedSenders);
   }
   updateAllowedSenderIds(ids) {
     this.allowedSenders = new Set(ids);
+  }
+  /** AGE-116: set while an ephemeral port replaces a pinned port that the OS refused. */
+  get pinnedPortFallback() {
+    return this.portFallback;
   }
   /** Bound loopback port once started (ephemeral binds resolve here). */
   get port() {
@@ -277,13 +294,19 @@ var CurlCommAdapter = class {
         });
       });
     });
-    await new Promise((resolvePromise, rejectPromise) => {
-      server.once("error", rejectPromise);
-      server.listen(this.options.port ?? 0, CURL_LOOPBACK_HOST, () => {
-        server.removeListener("error", rejectPromise);
-        resolvePromise();
-      });
-    });
+    const listen = this.options.listen ?? listenOnLoopback;
+    const requestedPort = this.options.port ?? 0;
+    let fallback = null;
+    this.portFallback = null;
+    try {
+      await listen(server, requestedPort, CURL_LOOPBACK_HOST);
+    } catch (error) {
+      if (requestedPort === 0 || error?.code !== "EACCES") throw error;
+      this.log(describeCurlPinnedPortDenied(String(this.accountId), requestedPort));
+      await listen(server, 0, CURL_LOOPBACK_HOST);
+      fallback = { requestedPort, reason: "listen_eacces" };
+    }
+    this.portFallback = fallback;
     this.server = server;
     this.boundPort = server.address().port;
     await this.writeEndpointFile();
@@ -297,6 +320,7 @@ var CurlCommAdapter = class {
     }
     await this.removeEndpointFile();
     this.boundPort = null;
+    this.portFallback = null;
     this.emitState("disconnected");
   }
   onInbound(handler) {
@@ -595,6 +619,10 @@ var CurlCommAdapter = class {
             agent: this.options.agent,
             host: CURL_LOOPBACK_HOST,
             port: this.boundPort,
+            ...this.portFallback ? {
+              requested_port: this.portFallback.requestedPort,
+              port_fallback_reason: this.portFallback.reason
+            } : {},
             url: `http://${CURL_LOOPBACK_HOST}:${this.boundPort}${CURL_MESSAGES_PATH}`,
             pid: process.pid,
             started_at: this.now()

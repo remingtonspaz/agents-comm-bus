@@ -5,5 +5,5 @@
  * `DAEMON_VERSION` and plugin package versions. Bump when shipped curl adapter
  * behavior changes.
  */
-export const ADAPTER_VERSION = "0.1.3";
+export const ADAPTER_VERSION = "0.1.4";
 //# sourceMappingURL=version.js.map
