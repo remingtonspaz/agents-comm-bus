@@ -150,7 +150,7 @@ export async function ensureDaemon(options = {}) {
             }
         }
         const found = await probeFromPortFile(discoveryPaths.portFile, probe, {
-            pidFile: discoveryPaths.pidFile, isPidAlive,
+            discoveryRoot: discoveryPaths.root, pidFile: discoveryPaths.pidFile, isPidAlive,
             allowCleanup: () => foreignRoot === undefined,
             onBusy: (pid) => {
                 if (warnedBusy)
@@ -503,9 +503,19 @@ async function probeFromPortFile(portFile, probe, options) {
         const dead = pid !== undefined && !options.isPidAlive(pid);
         const refused = error?.code === "ECONNREFUSED";
         // Timeout/reset/malformed hello is not evidence that an incumbent died.
-        // Recheck the observed port before cleanup; never remove a replacement.
-        if (options.allowCleanup?.() !== false && (dead || refused) && await readPortFile(portFile) === port) {
-            await rm(portFile, { force: true });
+        // AGE-115: serialize the final checks AND unlink with claim publication.
+        // Re-reading alone still lets a writer replace the file before rm runs.
+        if (options.allowCleanup?.() !== false && (dead || refused)) {
+            await withDiscoveryGuard(options.discoveryRoot, { pid: process.pid, startedAt: currentProcessStartEpochMs() }, async () => {
+                if (options.allowCleanup?.() === false || await readDiscoveryClaim(options.discoveryRoot))
+                    return;
+                const currentPid = await readPidFile(options.pidFile);
+                if (currentPid !== pid || await readPortFile(portFile) !== port)
+                    return;
+                if (refused || (currentPid !== undefined && !options.isPidAlive(currentPid))) {
+                    await rm(portFile, { force: true });
+                }
+            }, { isPidAlive: options.isPidAlive });
         }
         else if (pid !== undefined && !dead) {
             options.onBusy(pid);

@@ -2,13 +2,15 @@ import { readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { readDiscoveryClaim } from "../bootstrap/discovery-claim.js";
+
 import type { LeaseRecord } from "../runtime/comm-lease.js";
 import { commLeasePath } from "../runtime/comm-lease.js";
 import { DAEMON_VERSION } from "../config.js";
 import { connectIpc } from "../ipc/client.js";
 import type { DaemonStatusSummary } from "../daemon.js";
 import { openSqliteStorage } from "../storage/sqlite.js";
-import { resolveDiscoveryPaths, resolveStatePaths } from "../paths.js";
+import { normalizeDaemonRootPath, resolveDiscoveryPaths, resolveStatePaths } from "../paths.js";
 
 export interface DaemonStatusSnapshot {
   daemon: {
@@ -53,8 +55,11 @@ export async function daemonStatus(options: {
     discoveryRoot: options.discoveryRoot ?? process.env.AGENTS_COMM_BUS_DISCOVERY_ROOT,
   });
 
-  const pid = await readPidFile(discoveryPaths.pidFile);
-  const port = await readPortFile(discoveryPaths.portFile);
+  // AGE-115: mirrors may be missing until the watchdog repairs them.
+  const owner = await readDiscoveryClaim(discoveryPaths.root);
+  const foreignOwner = owner && normalizeDaemonRootPath(owner.stateRoot) !== normalizeDaemonRootPath(statePaths.root);
+  const pid = owner?.pid ?? await readPidFile(discoveryPaths.pidFile);
+  const port = owner?.port ?? await readPortFile(discoveryPaths.portFile);
   const commLeases = await listCommLeasesForPid(pid);
   const conversations = await listRecentConversations(statePaths.database);
   const watchers = await listWatcherPids(statePaths.root);
@@ -75,12 +80,18 @@ export async function daemonStatus(options: {
   const timeoutMs = options.timeoutMs ?? 2_000;
   let connection: Awaited<ReturnType<typeof connectIpc>> | null = null;
   try {
+    if (foreignOwner) throw new Error("daemon discovery belongs to a different state root");
     connection = await connectIpc({
       port,
       clientVersion: DAEMON_VERSION,
       timeoutMs,
       metadata: { shimName: "agents-comm-bus/cli", operation: "daemon_status" },
     });
+    if (owner && (connection.hello.metadata?.pid !== owner.pid ||
+        typeof connection.hello.metadata?.stateRoot !== "string" ||
+        normalizeDaemonRootPath(connection.hello.metadata.stateRoot) !== normalizeDaemonRootPath(statePaths.root))) {
+      throw new Error("daemon handshake does not match discovery owner");
+    }
     const runtime = (await connection.request("daemon_status", {})) as DaemonStatusSummary;
     return {
       daemon: {
@@ -236,8 +247,9 @@ async function listCommLeasesForPid(
 async function listRecentConversations(
   databasePath: string,
 ): Promise<DaemonStatusSnapshot["conversations"]> {
+  let storage: Awaited<ReturnType<typeof openSqliteStorage>> | undefined;
   try {
-    const storage = await openSqliteStorage(databasePath);
+    storage = await openSqliteStorage(databasePath);
     const rows = await storage.listConversations({ limit: 25 });
     return rows.map((row) => ({
       conversation_id: row.conversation_id,
@@ -249,6 +261,8 @@ async function listRecentConversations(
     }));
   } catch {
     return [];
+  } finally {
+    storage?.close();
   }
 }
 

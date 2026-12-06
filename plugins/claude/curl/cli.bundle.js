@@ -3681,7 +3681,7 @@ import { createHash } from "node:crypto";
 
 // ../core-daemon/config.ts
 var DAEMON_NAME = "agents-comm-bus";
-var DAEMON_VERSION = "0.2.71";
+var DAEMON_VERSION = "0.2.72";
 var IPC_PROTOCOL_VERSION = "1.3.0";
 var IPC_HOST = "127.0.0.1";
 var DEFAULT_BOOTSTRAP_TIMEOUT_MS = 2e4;
@@ -6178,6 +6178,7 @@ async function ensureDaemon(options = {}) {
       }
     }
     const found = await probeFromPortFile(discoveryPaths.portFile, probe, {
+      discoveryRoot: discoveryPaths.root,
       pidFile: discoveryPaths.pidFile,
       isPidAlive,
       allowCleanup: () => foreignRoot === void 0,
@@ -6520,8 +6521,20 @@ async function probeFromPortFile(portFile, probe, options) {
     const pid = await readPidFile(options.pidFile);
     const dead = pid !== void 0 && !options.isPidAlive(pid);
     const refused = error?.code === "ECONNREFUSED";
-    if (options.allowCleanup?.() !== false && (dead || refused) && await readPortFile(portFile) === port) {
-      await rm4(portFile, { force: true });
+    if (options.allowCleanup?.() !== false && (dead || refused)) {
+      await withDiscoveryGuard(
+        options.discoveryRoot,
+        { pid: process.pid, startedAt: currentProcessStartEpochMs() },
+        async () => {
+          if (options.allowCleanup?.() === false || await readDiscoveryClaim(options.discoveryRoot)) return;
+          const currentPid = await readPidFile(options.pidFile);
+          if (currentPid !== pid || await readPortFile(portFile) !== port) return;
+          if (refused || currentPid !== void 0 && !options.isPidAlive(currentPid)) {
+            await rm4(portFile, { force: true });
+          }
+        },
+        { isPidAlive: options.isPidAlive }
+      );
     } else if (pid !== void 0 && !dead) {
       options.onBusy(pid);
     }
@@ -8571,8 +8584,10 @@ async function daemonStatus(options = {}) {
     stateRoot: statePaths.root,
     discoveryRoot: options.discoveryRoot ?? process.env.AGENTS_COMM_BUS_DISCOVERY_ROOT
   });
-  const pid = await readPidFile2(discoveryPaths.pidFile);
-  const port = await readPortFile3(discoveryPaths.portFile);
+  const owner = await readDiscoveryClaim(discoveryPaths.root);
+  const foreignOwner = owner && normalizeDaemonRootPath(owner.stateRoot) !== normalizeDaemonRootPath(statePaths.root);
+  const pid = owner?.pid ?? await readPidFile2(discoveryPaths.pidFile);
+  const port = owner?.port ?? await readPortFile3(discoveryPaths.portFile);
   const commLeases = await listCommLeasesForPid(pid);
   const conversations = await listRecentConversations(statePaths.database);
   const watchers = await listWatcherPids(statePaths.root);
@@ -8591,12 +8606,16 @@ async function daemonStatus(options = {}) {
   const timeoutMs = options.timeoutMs ?? 2e3;
   let connection = null;
   try {
+    if (foreignOwner) throw new Error("daemon discovery belongs to a different state root");
     connection = await connectIpc({
       port,
       clientVersion: DAEMON_VERSION,
       timeoutMs,
       metadata: { shimName: "agents-comm-bus/cli", operation: "daemon_status" }
     });
+    if (owner && (connection.hello.metadata?.pid !== owner.pid || typeof connection.hello.metadata?.stateRoot !== "string" || normalizeDaemonRootPath(connection.hello.metadata.stateRoot) !== normalizeDaemonRootPath(statePaths.root))) {
+      throw new Error("daemon handshake does not match discovery owner");
+    }
     const runtime = await connection.request("daemon_status", {});
     return {
       daemon: {
@@ -8733,8 +8752,9 @@ async function listCommLeasesForPid(pid) {
   return out;
 }
 async function listRecentConversations(databasePath) {
+  let storage;
   try {
-    const storage = await openSqliteStorage(databasePath);
+    storage = await openSqliteStorage(databasePath);
     const rows = await storage.listConversations({ limit: 25 });
     return rows.map((row) => ({
       conversation_id: row.conversation_id,
@@ -8746,6 +8766,8 @@ async function listRecentConversations(databasePath) {
     }));
   } catch {
     return [];
+  } finally {
+    storage?.close();
   }
 }
 async function listWatcherPids(stateRoot2) {

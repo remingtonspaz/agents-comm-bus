@@ -67,5 +67,11 @@ export declare function readDiscoveryClaimRaw(discoveryRoot: string): Promise<{
 export declare function parseDiscoveryClaim(raw: string): DiscoveryClaim | undefined;
 export declare function discoveryClaimIdentityMatches(claim: DiscoveryClaim, selfPid: number, selfStartedAt: number | null): boolean;
 export declare function claimDiscovery(input: ClaimDiscoveryInput): Promise<ClaimDiscoveryResult>;
+/** Repair legacy mirrors only while the exact observed owner still holds the slot. */
+export declare function repairDiscoveryFiles(input: {
+    stateRoot: string;
+    discoveryRoot: string;
+    expectedClaim: DiscoveryClaim;
+}): Promise<void>;
 export declare function writeDaemonDiscoveryFiles(input: WriteDaemonDiscoveryFilesInput): Promise<void>;
 //# sourceMappingURL=discovery-claim.d.ts.map

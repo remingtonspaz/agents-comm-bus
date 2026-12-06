@@ -3725,7 +3725,7 @@ import os4 from "node:os";
 
 // ../core-daemon/config.ts
 var DAEMON_NAME = "agents-comm-bus";
-var DAEMON_VERSION = "0.2.71";
+var DAEMON_VERSION = "0.2.72";
 var IPC_PROTOCOL_VERSION = "1.3.0";
 var IPC_HOST = "127.0.0.1";
 function protocolMajor(version) {
@@ -5992,6 +5992,21 @@ async function writeOwnerClaimAtomic(ownerFile, claim, options) {
     await rm3(tempFile, { force: true });
   }
 }
+async function repairDiscoveryFiles(input) {
+  const paths = resolveDiscoveryPaths(input);
+  const expected = input.expectedClaim;
+  if (normalizeDaemonRootPath(expected.stateRoot) !== normalizeDaemonRootPath(input.stateRoot)) return;
+  await withDiscoveryGuard(
+    paths.root,
+    { pid: expected.pid, startedAt: expected.startedAt },
+    async () => {
+      const current = await readDiscoveryClaim(paths.root);
+      if (!current || current.pid !== expected.pid || current.port !== expected.port || current.stateRoot !== expected.stateRoot || current.startedAt !== expected.startedAt || current.protocolVersion !== expected.protocolVersion || current.nonce !== expected.nonce) return;
+      if (await readPidFile(paths.pidFile) === current.pid && await readPortFile(paths.portFile) === current.port) return;
+      await writeDerivedDiscoveryFiles(paths, current);
+    }
+  );
+}
 async function writeDerivedDiscoveryFiles(paths, claim, now) {
   await writeFile2(paths.pidFile, `${claim.pid}
 `, "utf8");
@@ -6447,6 +6462,13 @@ async function checkDaemonPidOwnership(options) {
     const owner = await readDiscoveryClaim(discoveryRoot2);
     if (owner) {
       if (discoveryClaimIdentityMatches(owner, selfPid, selfStartedAt)) {
+        if (options.stateRoot && owner.port === options.port) {
+          try {
+            await repairDiscoveryFiles({ stateRoot: options.stateRoot, discoveryRoot: discoveryRoot2, expectedClaim: owner });
+          } catch (error) {
+            return { status: "stayed_alive", selfPid, reason: "reclaim_error", error: errorMessage(error) };
+          }
+        }
         return { status: "current", selfPid };
       }
       let ownerAlive2;

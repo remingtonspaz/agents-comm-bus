@@ -332,6 +332,25 @@ async function writeOwnerClaimAtomic(ownerFile, claim, options) {
         await rm(tempFile, { force: true });
     }
 }
+/** Repair legacy mirrors only while the exact observed owner still holds the slot. */
+export async function repairDiscoveryFiles(input) {
+    const paths = resolveDiscoveryPaths(input);
+    const expected = input.expectedClaim;
+    if (normalizeDaemonRootPath(expected.stateRoot) !== normalizeDaemonRootPath(input.stateRoot))
+        return;
+    await withDiscoveryGuard(paths.root, { pid: expected.pid, startedAt: expected.startedAt }, async () => {
+        const current = await readDiscoveryClaim(paths.root);
+        // Include nonce, port and root: pid/start-time alone cannot fence a new claim.
+        if (!current || current.pid !== expected.pid || current.port !== expected.port ||
+            current.stateRoot !== expected.stateRoot || current.startedAt !== expected.startedAt ||
+            current.protocolVersion !== expected.protocolVersion || current.nonce !== expected.nonce)
+            return;
+        if (await readPidFile(paths.pidFile) === current.pid &&
+            await readPortFile(paths.portFile) === current.port)
+            return;
+        await writeDerivedDiscoveryFiles(paths, current);
+    });
+}
 async function writeDerivedDiscoveryFiles(paths, claim, now) {
     await writeFile(paths.pidFile, `${claim.pid}\n`, "utf8");
     const clock = now ?? Date.now;

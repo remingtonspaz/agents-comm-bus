@@ -4,6 +4,7 @@ import type { AuditStore } from "agents-comm-bus-core";
 import {
   discoveryClaimIdentityMatches,
   readDiscoveryClaim,
+  repairDiscoveryFiles,
   writeDaemonDiscoveryFiles,
 } from "./discovery-claim.js";
 import { currentProcessStartEpochMs } from "../runtime/process-start-epoch.js";
@@ -141,6 +142,15 @@ export async function checkDaemonPidOwnership(
     const owner = await readDiscoveryClaim(discoveryRoot);
     if (owner) {
       if (discoveryClaimIdentityMatches(owner, selfPid, selfStartedAt)) {
+        // AGE-115: owner.json is authoritative; missing/wrong mirrors must heal
+        // even when ownership itself has not changed.
+        if (options.stateRoot && owner.port === options.port) {
+          try {
+            await repairDiscoveryFiles({ stateRoot: options.stateRoot, discoveryRoot, expectedClaim: owner });
+          } catch (error) {
+            return { status: "stayed_alive", selfPid, reason: "reclaim_error", error: errorMessage(error) };
+          }
+        }
         return { status: "current", selfPid };
       }
 

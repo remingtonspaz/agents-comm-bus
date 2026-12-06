@@ -3727,7 +3727,7 @@ var JsonlAuditStore = class {
 
 // dist/core-daemon/config.js
 var DAEMON_NAME = "agents-comm-bus";
-var DAEMON_VERSION = "0.2.71";
+var DAEMON_VERSION = "0.2.72";
 var IPC_PROTOCOL_VERSION = "1.3.0";
 var IPC_HOST = "127.0.0.1";
 var DEFAULT_BOOTSTRAP_TIMEOUT_MS = 2e4;
@@ -4718,6 +4718,7 @@ async function ensureDaemon(options = {}) {
       }
     }
     const found = await probeFromPortFile(discoveryPaths.portFile, probe, {
+      discoveryRoot: discoveryPaths.root,
       pidFile: discoveryPaths.pidFile,
       isPidAlive,
       allowCleanup: () => foreignRoot === void 0,
@@ -5050,8 +5051,17 @@ async function probeFromPortFile(portFile, probe, options) {
     const pid = await readPidFile(options.pidFile);
     const dead = pid !== void 0 && !options.isPidAlive(pid);
     const refused = error?.code === "ECONNREFUSED";
-    if (options.allowCleanup?.() !== false && (dead || refused) && await readPortFile(portFile) === port) {
-      await rm4(portFile, { force: true });
+    if (options.allowCleanup?.() !== false && (dead || refused)) {
+      await withDiscoveryGuard(options.discoveryRoot, { pid: process.pid, startedAt: currentProcessStartEpochMs() }, async () => {
+        if (options.allowCleanup?.() === false || await readDiscoveryClaim(options.discoveryRoot))
+          return;
+        const currentPid = await readPidFile(options.pidFile);
+        if (currentPid !== pid || await readPortFile(portFile) !== port)
+          return;
+        if (refused || currentPid !== void 0 && !options.isPidAlive(currentPid)) {
+          await rm4(portFile, { force: true });
+        }
+      }, { isPidAlive: options.isPidAlive });
     } else if (pid !== void 0 && !dead) {
       options.onBusy(pid);
     }
