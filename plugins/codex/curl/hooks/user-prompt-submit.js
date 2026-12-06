@@ -3898,13 +3898,13 @@ function resolveCodexSessionId(hookInput = {}) {
 
 // dist/core-daemon/host-runtime/entry-ensures.js
 import { existsSync as existsSync4 } from "node:fs";
-import path14 from "node:path";
+import path15 from "node:path";
 
 // dist/core-daemon/bootstrap/ensure-daemon.js
 import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { mkdir as mkdir5, open as open3, readFile as readFile4, rm as rm4 } from "node:fs/promises";
-import path9 from "node:path";
+import path10 from "node:path";
 
 // dist/core-daemon/storage/audit.js
 import { createReadStream } from "node:fs";
@@ -3914,8 +3914,8 @@ import { createInterface } from "node:readline/promises";
 
 // dist/core-daemon/storage/jsonl.js
 import { open } from "node:fs/promises";
-async function appendJsonLine(path15, value) {
-  const handle = await open(path15, "a");
+async function appendJsonLine(path16, value) {
+  const handle = await open(path16, "a");
   try {
     await handle.writeFile(`${JSON.stringify(value)}
 `, "utf8");
@@ -3935,18 +3935,18 @@ var JsonlAuditStore = class {
     this.root = root;
   }
   async append(event) {
-    const path15 = this.pathFor(event.timestamp);
-    await mkdir(dirname(path15), { recursive: true });
-    await appendJsonLine(path15, event);
+    const path16 = this.pathFor(event.timestamp);
+    await mkdir(dirname(path16), { recursive: true });
+    await appendJsonLine(path16, event);
   }
   pathFor(timestamp) {
     return join(this.root, "audit", `${utcDay(timestamp)}.jsonl`);
   }
   async hasInboundReceived(conversation_id, message, auditTimestamp) {
-    const path15 = this.pathFor(auditTimestamp ?? Date.now());
+    const path16 = this.pathFor(auditTimestamp ?? Date.now());
     try {
       const lines = createInterface({
-        input: createReadStream(path15, { encoding: "utf8" }),
+        input: createReadStream(path16, { encoding: "utf8" }),
         crlfDelay: Infinity
       });
       for await (const line of lines) {
@@ -3966,7 +3966,7 @@ var JsonlAuditStore = class {
 
 // dist/core-daemon/config.js
 var DAEMON_NAME = "agents-comm-bus";
-var DAEMON_VERSION = "0.2.70";
+var DAEMON_VERSION = "0.2.71";
 var IPC_PROTOCOL_VERSION = "1.3.0";
 var IPC_HOST = "127.0.0.1";
 var DEFAULT_BOOTSTRAP_TIMEOUT_MS = 2e4;
@@ -4790,7 +4790,44 @@ function parseDiscoveryClaim(raw) {
   }
 }
 
+// dist/core-daemon/bootstrap/node-binary.js
+import { statSync } from "node:fs";
+import path9 from "node:path";
+var DAEMON_NODE_ENV = "AGENTS_COMM_BUS_NODE";
+function resolveDaemonNodeBinary(input) {
+  const platform = input.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path9.win32 : path9.posix;
+  const override = input.env[DAEMON_NODE_ENV]?.trim();
+  if (override)
+    return override;
+  const base = pathApi.basename(input.execPath).toLowerCase();
+  if (base === "node" || base === "node.exe")
+    return input.execPath;
+  const binaryName = platform === "win32" ? "node.exe" : "node";
+  for (const dir of pathDirectories(input.env, platform)) {
+    const candidate = pathApi.join(dir, binaryName);
+    if (isFile(candidate))
+      return candidate;
+  }
+  throw new Error(`agents-comm-bus: refusing to start the daemon with non-node host binary ${input.execPath}; no ${binaryName} was found on PATH. Install node or set ${DAEMON_NODE_ENV} to a node binary.`);
+}
+function pathDirectories(env, platform) {
+  const key = platform === "win32" ? Object.keys(env).find((name) => name.toLowerCase() === "path") : "PATH";
+  const raw = key === void 0 ? void 0 : env[key];
+  if (!raw)
+    return [];
+  return raw.split(platform === "win32" ? ";" : ":").map((dir) => dir.trim().replace(/^"(.*)"$/, "$1")).filter((dir) => dir.length > 0);
+}
+function isFile(candidate) {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 // dist/core-daemon/bootstrap/ensure-daemon.js
+var DAEMON_CHILD_ENV = "AGENTS_COMM_BUS_DAEMON_CHILD";
 function claimToIncumbentIdentity(claim) {
   return { pid: claim.pid, port: claim.port, startedAt: claim.startedAt };
 }
@@ -5045,6 +5082,9 @@ async function ensureDaemon(options = {}) {
         }
         if (Date.now() >= deadline)
           break;
+        if (env[DAEMON_CHILD_ENV] === "1") {
+          throw new Error(`agents-comm-bus: refusing to start a daemon from a process that was itself started as a daemon child (${DAEMON_CHILD_ENV}=1; recursive spawn guard)`);
+        }
         if (options.spawnDaemon) {
           await options.spawnDaemon(paths, discoveryPaths);
         } else {
@@ -5268,7 +5308,7 @@ async function waitForDaemon(probeDiscovery, deadline, retryMs) {
   return void 0;
 }
 function daemonStderrLogPath(stateRoot2) {
-  return path9.join(stateRoot2, "daemon.stderr.log");
+  return path10.join(stateRoot2, "daemon.stderr.log");
 }
 function daemonSpawnStdio(stateRoot2) {
   mkdirSync(stateRoot2, { recursive: true });
@@ -5333,19 +5373,30 @@ function defaultTerminateDaemon(pid) {
   }
   process.kill(pid, "SIGTERM");
 }
-function defaultSpawnDaemon(paths, discoveryPaths, env = process.env) {
+function buildDaemonSpawnPlan(paths, discoveryPaths, env = process.env, execPath = process.execPath) {
   const binOverride = env.AGENTS_COMM_BUS_BIN;
-  const daemonEntry = binOverride ? path9.resolve(binOverride) : path9.join(paths.root, "bin", "daemon.js");
-  const stdio = daemonSpawnStdio(paths.root);
-  const child = spawn(process.execPath, [daemonEntry, "serve"], {
-    detached: true,
-    stdio,
-    env: {
-      ...env,
-      AGENTS_COMM_BUS_STATE_ROOT: paths.root,
-      AGENTS_COMM_BUS_DISCOVERY_ROOT: discoveryPaths.root
+  const daemonEntry = binOverride ? path10.resolve(binOverride) : path10.join(paths.root, "bin", "daemon.js");
+  return {
+    // AGE-114: never process.execPath blindly; a non-node host binary would
+    // run `daemon.js serve` as its own input.
+    command: resolveDaemonNodeBinary({ execPath, env }),
+    args: [daemonEntry, "serve"],
+    options: {
+      detached: true,
+      windowsHide: true,
+      env: {
+        ...env,
+        AGENTS_COMM_BUS_STATE_ROOT: paths.root,
+        AGENTS_COMM_BUS_DISCOVERY_ROOT: discoveryPaths.root,
+        [DAEMON_CHILD_ENV]: "1"
+      }
     }
-  });
+  };
+}
+function defaultSpawnDaemon(paths, discoveryPaths, env = process.env) {
+  const plan = buildDaemonSpawnPlan(paths, discoveryPaths, env);
+  const stdio = daemonSpawnStdio(paths.root);
+  const child = spawn(plan.command, plan.args, { ...plan.options, stdio });
   try {
     closeSync(stdio[1]);
   } catch {
@@ -5355,7 +5406,7 @@ function defaultSpawnDaemon(paths, discoveryPaths, env = process.env) {
 function warnIfSourceModeSharesDiscoveryRoot(input) {
   if (!input.env.AGENTS_COMM_BUS_BIN)
     return;
-  if (path9.resolve(input.stateRoot) !== path9.resolve(input.discoveryRoot))
+  if (path10.resolve(input.stateRoot) !== path10.resolve(input.discoveryRoot))
     return;
   input.log("agents-comm-bus: source/dev daemon is sharing the production discovery root; set discoveryRoot in .agents-comm-bus-dev.json (for example .agents-comm-bus-discovery/) to let dev and prod daemons coexist.");
 }
@@ -5364,12 +5415,12 @@ function sleep2(ms) {
 }
 
 // dist/core-daemon/host-runtime/ensure-central-install.js
-import path13 from "node:path";
+import path14 from "node:path";
 import { existsSync as existsSync3 } from "node:fs";
 import { readFile as readFile7 } from "node:fs/promises";
 
 // dist/core-daemon/host-runtime/run-central-install.js
-import path12 from "node:path";
+import path13 from "node:path";
 import { existsSync as existsSync2 } from "node:fs";
 
 // dist/core-daemon/host-runtime/reconcile-central-install.js
@@ -5564,7 +5615,7 @@ function join2(dir, name) {
 
 // dist/core-daemon/host-runtime/node-fs-seam.js
 import { mkdir as mkdir6, copyFile, writeFile as writeFile3, rename as rename3, access, readFile as readFile5, chmod } from "node:fs/promises";
-import path10 from "node:path";
+import path11 from "node:path";
 function createAtomicNodeFsSeam() {
   return {
     mkdirp: async (dir) => {
@@ -5611,21 +5662,21 @@ async function readJsonOrNull(p) {
   }
 }
 function resolveCentralPaths(stateRoot2, comm) {
-  const bin = path10.join(stateRoot2, "bin");
-  const adapters = path10.join(stateRoot2, "adapters");
+  const bin = path11.join(stateRoot2, "bin");
+  const adapters = path11.join(stateRoot2, "adapters");
   return {
-    daemonBundle: path10.join(bin, "daemon.js"),
-    daemonVersionFile: path10.join(bin, "version.json"),
-    cliBundle: path10.join(bin, "cli.js"),
-    adapterBundle: path10.join(adapters, `${comm}.js`),
-    adapterVersionFile: path10.join(adapters, `${comm}.version.json`)
+    daemonBundle: path11.join(bin, "daemon.js"),
+    daemonVersionFile: path11.join(bin, "version.json"),
+    cliBundle: path11.join(bin, "cli.js"),
+    adapterBundle: path11.join(adapters, `${comm}.js`),
+    adapterVersionFile: path11.join(adapters, `${comm}.version.json`)
   };
 }
 
 // dist/core-daemon/host-runtime/install-lock.js
 import { constants as constants2 } from "node:fs";
 import { open as fsOpen, readFile as readFile6, rm as rm5, mkdir as mkdir7, stat as stat2 } from "node:fs/promises";
-import path11 from "node:path";
+import path12 from "node:path";
 var DEFAULTS = { timeoutMs: 5e3, retryMs: 50, staleMs: 3e4 };
 var TRANSIENT_WIN32_OPEN_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
 async function acquireInstallLock(lockPath, options = {}) {
@@ -5636,7 +5687,7 @@ async function acquireInstallLock(lockPath, options = {}) {
   const sleep3 = options.sleep ?? defaultSleep;
   const openFn = options.open ?? fsOpen;
   const platform = options.platform ?? process.platform;
-  await mkdir7(path11.dirname(lockPath), { recursive: true });
+  await mkdir7(path12.dirname(lockPath), { recursive: true });
   const token = `${process.pid}:${now()}`;
   const start = now();
   let stoleStale = false;
@@ -5728,7 +5779,7 @@ function lockTimeoutError(lockPath, timeoutMs, cause) {
 var INSTALL_LOCK_NAME = "install.lock";
 async function runCentralInstall(stateRoot2, actor, deps = {}) {
   const fs2 = deps.fs ?? createAtomicNodeFsSeam();
-  const lockPath = path12.join(stateRoot2, INSTALL_LOCK_NAME);
+  const lockPath = path13.join(stateRoot2, INSTALL_LOCK_NAME);
   const lock = await acquireInstallLock(lockPath, deps.lock ?? {});
   try {
     const state = await readCentralState(stateRoot2, actor.comm);
@@ -5737,7 +5788,7 @@ async function runCentralInstall(stateRoot2, actor, deps = {}) {
     const paths = resolveCentralPaths(stateRoot2, actor.comm);
     const result = await executeInstallPlan(plan, actor, paths, fs2);
     if (plan.daemon.writeBundle && actor.pluginInstallDir) {
-      const cliSrc = path12.join(actor.pluginInstallDir, "cli.bundle.js");
+      const cliSrc = path13.join(actor.pluginInstallDir, "cli.bundle.js");
       if (existsSync2(cliSrc)) {
         await installCliLaunchers(paths, cliSrc, fs2);
         result.wroteBundles.push(paths.cliBundle);
@@ -5759,7 +5810,7 @@ async function readInstallStamp(pluginInstallDir, deps = {}) {
     return null;
   const read = deps.readFile ?? readFile7;
   try {
-    const raw = await read(path13.join(pluginInstallDir, INSTALL_STAMP_NAME), "utf8");
+    const raw = await read(path14.join(pluginInstallDir, INSTALL_STAMP_NAME), "utf8");
     const parsed = JSON.parse(stripBom(raw));
     if (!parsed || parsed.schema_version !== 1 || typeof parsed.plugin_version !== "string" || typeof parsed.daemon_bundle_version !== "string" || typeof parsed.adapter_bundle_version !== "string" || !isValidAdapterBundleVersionsMap(parsed.adapter_bundle_versions)) {
       return null;
@@ -5777,7 +5828,7 @@ async function ensureCentralInstall(options) {
   }
   const stamp = await readInstallStamp(options.pluginInstallDir, options.deps);
   if (!options.pluginInstallDir || !stamp) {
-    if (options.stateRoot && existsSync3(path13.join(options.stateRoot, "bin", "daemon.js"))) {
+    if (options.stateRoot && existsSync3(path14.join(options.stateRoot, "bin", "daemon.js"))) {
       return { mode: "production", skipped: true };
     }
     throw new Error(`central install (production mode): missing or invalid plugin install metadata.
@@ -5859,11 +5910,11 @@ function resolveEntryContext(fromDir, deps = {}) {
   };
 }
 function findAncestorContaining(dir, name, exists) {
-  let current = path14.resolve(dir);
+  let current = path15.resolve(dir);
   for (; ; ) {
-    if (exists(path14.join(current, name)))
+    if (exists(path15.join(current, name)))
       return current;
-    const parent = path14.dirname(current);
+    const parent = path15.dirname(current);
     if (parent === current)
       return void 0;
     current = parent;

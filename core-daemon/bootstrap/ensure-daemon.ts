@@ -39,8 +39,15 @@ import {
 } from "./discovery-claim.js";
 import { withDiscoveryGuard } from "./discovery-guard.js";
 import { currentProcessStartEpochMs } from "../runtime/process-start-epoch.js";
+import { resolveDaemonNodeBinary } from "./node-binary.js";
 
 export { writeDaemonDiscoveryFiles, type WriteDaemonDiscoveryFilesInput };
+
+/**
+ * AGE-114: set on the spawned daemon child. A process that carries it never
+ * spawns a daemon; the real daemon removes it at startup (see serve.ts).
+ */
+export const DAEMON_CHILD_ENV = "AGENTS_COMM_BUS_DAEMON_CHILD";
 
 interface IncumbentIdentity {
   pid?: number;
@@ -345,6 +352,15 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<E
           break;
         }
         if (Date.now() >= deadline) break;
+        if (env[DAEMON_CHILD_ENV] === "1") {
+          // AGE-114: this process was itself started as the daemon child. If it
+          // is not the daemon (a non-node host that ran `daemon.js serve` as its
+          // own input), another spawn is the start of a recursive fork.
+          throw new Error(
+            `agents-comm-bus: refusing to start a daemon from a process that was itself started as a daemon child ` +
+              `(${DAEMON_CHILD_ENV}=1; recursive spawn guard)`,
+          );
+        }
         if (options.spawnDaemon) {
           await options.spawnDaemon(paths, discoveryPaths);
         } else {
@@ -733,11 +749,19 @@ function defaultTerminateDaemon(pid: number): void {
   process.kill(pid, "SIGTERM");
 }
 
-function defaultSpawnDaemon(
+export interface DaemonSpawnPlan {
+  command: string;
+  args: string[];
+  options: { detached: true; windowsHide: true; env: NodeJS.ProcessEnv };
+}
+
+/** Pure spawn description for the daemon child; `stdio` is added by the caller. */
+export function buildDaemonSpawnPlan(
   paths: AgentsCommBusPaths,
   discoveryPaths: AgentsCommBusDiscoveryPaths,
   env: NodeJS.ProcessEnv = process.env,
-): void {
+  execPath: string = process.execPath,
+): DaemonSpawnPlan {
   // Source/dev mode is signalled by AGENTS_COMM_BUS_BIN (the authoritative
   // source switch, same one resolveInstallMode keys on): run the daemon from
   // the project's source entry. Otherwise this is a production/central install,
@@ -750,16 +774,33 @@ function defaultSpawnDaemon(
   const daemonEntry = binOverride
     ? path.resolve(binOverride)
     : path.join(paths.root, "bin", "daemon.js");
-  const stdio = daemonSpawnStdio(paths.root);
-  const child = spawn(process.execPath, [daemonEntry, "serve"], {
-    detached: true,
-    stdio,
-    env: {
-      ...env,
-      AGENTS_COMM_BUS_STATE_ROOT: paths.root,
-      AGENTS_COMM_BUS_DISCOVERY_ROOT: discoveryPaths.root,
+  return {
+    // AGE-114: never process.execPath blindly; a non-node host binary would
+    // run `daemon.js serve` as its own input.
+    command: resolveDaemonNodeBinary({ execPath, env }),
+    args: [daemonEntry, "serve"],
+    options: {
+      detached: true,
+      windowsHide: true,
+      env: {
+        ...env,
+        AGENTS_COMM_BUS_STATE_ROOT: paths.root,
+        AGENTS_COMM_BUS_DISCOVERY_ROOT: discoveryPaths.root,
+        [DAEMON_CHILD_ENV]: "1",
+      },
     },
-  });
+  };
+}
+
+function defaultSpawnDaemon(
+  paths: AgentsCommBusPaths,
+  discoveryPaths: AgentsCommBusDiscoveryPaths,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  // Resolve the plan first: a missing node must throw before the log fd opens.
+  const plan = buildDaemonSpawnPlan(paths, discoveryPaths, env);
+  const stdio = daemonSpawnStdio(paths.root);
+  const child = spawn(plan.command, plan.args, { ...plan.options, stdio });
   try {
     closeSync(stdio[1]);
   } catch {

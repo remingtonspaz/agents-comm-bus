@@ -38,6 +38,9 @@ function parseCodexPortRangeFromEnv(env = process.env) {
 }
 export async function startConfiguredDaemon() {
     process.title = `${DAEMON_NAME} daemon`;
+    // AGE-114: the spawn marker is for the recursion guard in ensureDaemon. This
+    // is the real daemon, so processes it starts must not inherit the marker.
+    delete process.env.AGENTS_COMM_BUS_DAEMON_CHILD;
     const paths = resolveStatePaths({ stateRoot: process.env.AGENTS_COMM_BUS_STATE_ROOT });
     const adaptersDir = resolveAdaptersDir(paths.root, process.env);
     const commAdapterFactories = await loadCommAdapterFactories({ adaptersDir });

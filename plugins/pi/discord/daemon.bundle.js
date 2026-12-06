@@ -3725,7 +3725,7 @@ import os4 from "node:os";
 
 // ../core-daemon/config.ts
 var DAEMON_NAME = "agents-comm-bus";
-var DAEMON_VERSION = "0.2.70";
+var DAEMON_VERSION = "0.2.71";
 var IPC_PROTOCOL_VERSION = "1.3.0";
 var IPC_HOST = "127.0.0.1";
 function protocolMajor(version) {
@@ -15664,6 +15664,7 @@ function parseCodexPortRangeFromEnv(env = process.env) {
 }
 async function startConfiguredDaemon() {
   process.title = `${DAEMON_NAME} daemon`;
+  delete process.env.AGENTS_COMM_BUS_DAEMON_CHILD;
   const paths = resolveStatePaths({ stateRoot: process.env.AGENTS_COMM_BUS_STATE_ROOT });
   const adaptersDir = resolveAdaptersDir(paths.root, process.env);
   const commAdapterFactories = await loadCommAdapterFactories({ adaptersDir });
